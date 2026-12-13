@@ -1,0 +1,195 @@
+'use strict';
+require('dotenv').config();
+const express = require('express');
+const session = require('express-session');
+const PgSession = require('connect-pg-simple')(session);
+const { Pool, types } = require('pg');
+types.setTypeParser(20, value => Number(value)); // PostgreSQL BIGINT IDs as JavaScript numbers
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
+const ExcelJS = require('exceljs');
+const PDFDocument = require('pdfkit');
+const path = require('path');
+
+if (!process.env.DATABASE_URL) {
+  console.error('Missing DATABASE_URL. Set your Neon PostgreSQL connection string.');
+  process.exit(1);
+}
+if (process.env.NODE_ENV === 'production' && (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 32)) {
+  console.error('Set SESSION_SECRET to a random string of at least 32 characters.');
+  process.exit(1);
+}
+
+const app = express();
+const PORT = Number(process.env.PORT || 3000);
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_SSL === 'disable' ? false : { rejectUnauthorized: false },
+  max: 5,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 15000
+});
+const q = (sql, params = []) => pool.query(sql, params);
+
+async function initDb() {
+  await q(`CREATE TABLE IF NOT EXISTS users (
+    id BIGSERIAL PRIMARY KEY, rfid TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('ADMIN','TECHNICIAN')),
+    active INTEGER NOT NULL DEFAULT 1, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`);
+  await q(`CREATE TABLE IF NOT EXISTS items (
+    id BIGSERIAL PRIMARY KEY, barcode TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+    date TEXT NOT NULL, condition TEXT NOT NULL, notes TEXT DEFAULT '', created_by BIGINT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY(created_by) REFERENCES users(id) ON DELETE SET NULL
+  )`);
+  await q(`CREATE TABLE IF NOT EXISTS tickets (
+    id BIGSERIAL PRIMARY KEY, request TEXT NOT NULL, assignee TEXT NOT NULL,
+    priority TEXT NOT NULL CHECK(priority IN ('HIGH','NORMAL','LOW')), date TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','IN_PROGRESS','COMPLETED')),
+    receipt_barcode TEXT NOT NULL UNIQUE, department TEXT NOT NULL, room TEXT NOT NULL,
+    phone TEXT NOT NULL, assigned_to BIGINT, created_by BIGINT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY(assigned_to) REFERENCES users(id) ON DELETE SET NULL,
+    FOREIGN KEY(created_by) REFERENCES users(id) ON DELETE SET NULL
+  )`);
+  await q(`CREATE TABLE IF NOT EXISTS activity_logs (
+    id BIGSERIAL PRIMARY KEY, user_id BIGINT, user_name TEXT NOT NULL, action TEXT NOT NULL,
+    entity_type TEXT NOT NULL, entity_id TEXT, details TEXT DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL
+  )`);
+  const { rows } = await q('SELECT COUNT(*)::int AS n FROM users');
+  if (!rows[0].n) {
+    const rfid = process.env.ADMIN_RFID || '123';
+    const name = process.env.ADMIN_NAME || 'Administrator';
+    await q("INSERT INTO users (rfid,name,role) VALUES ($1,$2,'ADMIN')", [rfid, name]);
+    console.log(`Created initial administrator account. RFID: ${rfid}`);
+  }
+}
+
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(helmet({ contentSecurityPolicy: false }));
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: false }));
+app.use(session({
+  store: new PgSession({ pool, tableName: 'user_sessions', createTableIfMissing: true }),
+  secret: process.env.SESSION_SECRET,
+  resave: false,
+  saveUninitialized: false,
+  cookie: { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 8 * 60 * 60 * 1000 }
+}));
+app.use(express.static(path.join(__dirname, 'public')));
+const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: 'draft-7', legacyHeaders: false });
+const today = () => new Date().toISOString().slice(0, 10);
+const clean = (v, max = 500) => String(v ?? '').trim().slice(0, max);
+const digits = v => /^\d{1,30}$/.test(String(v ?? ''));
+const validText = (v, max = 500) => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
+async function makeBarcode() {
+  for (;;) {
+    const code = String(100000000000 + Math.floor(Math.random() * 900000000000));
+    const found = await q('SELECT 1 FROM items WHERE barcode=$1 UNION SELECT 1 FROM tickets WHERE receipt_barcode=$1 LIMIT 1', [code]);
+    if (!found.rowCount) return code;
+  }
+}
+async function log(req, action, entityType, entityId = '', details = '') {
+  const u = req.session.user || null;
+  await q('INSERT INTO activity_logs (user_id,user_name,action,entity_type,entity_id,details) VALUES ($1,$2,$3,$4,$5,$6)',
+    [u?.id || null, u?.name || 'System', action, entityType, String(entityId), clean(details, 1000)]);
+}
+function auth(req, res, next) { if (!req.session.user) return res.status(401).json({ error: 'Please sign in.' }); next(); }
+function admin(req, res, next) { if (!req.session.user) return res.status(401).json({ error: 'Please sign in.' }); if (req.session.user.role !== 'ADMIN') return res.status(403).json({ error: 'Administrator access required.' }); next(); }
+
+app.post('/api/login', loginLimiter, async (req, res, next) => {
+  try {
+    const rfid = clean(req.body.rfid, 30);
+    if (!digits(rfid)) return res.status(400).json({ error: 'Enter a valid numeric RFID.' });
+    const result = await q('SELECT id,rfid,name,role,active FROM users WHERE rfid=$1', [rfid]);
+    const user = result.rows[0];
+    if (!user || !user.active) return res.status(401).json({ error: 'RFID is not registered or is disabled.' });
+    if (user.role === 'ADMIN' && clean(req.body.password, 200) !== (process.env.ADMIN_PASSWORD || 'admin123')) return res.status(401).json({ error: 'Administrator password is incorrect.' });
+    req.session.regenerate(async err => {
+      if (err) return res.status(500).json({ error: 'Could not start session.' });
+      try {
+        req.session.user = { id: Number(user.id), rfid: user.rfid, name: user.name, role: user.role };
+        await q("INSERT INTO activity_logs (user_id,user_name,action,entity_type,details) VALUES ($1,$2,'LOGIN','SESSION','Signed in')", [user.id, user.name]);
+        req.session.save(e => e ? res.status(500).json({ error: 'Could not save session.' }) : res.json({ user: req.session.user }));
+      } catch (e) { next(e); }
+    });
+  } catch (e) { next(e); }
+});
+app.post('/api/logout', auth, async (req, res, next) => { try { await q("INSERT INTO activity_logs (user_id,user_name,action,entity_type,details) VALUES ($1,$2,'LOGOUT','SESSION','Signed out')", [req.session.user.id, req.session.user.name]); req.session.destroy(() => res.json({ ok: true })); } catch (e) { next(e); } });
+app.get('/api/me', (req, res) => res.json({ user: req.session.user || null }));
+
+app.get('/api/dashboard', auth, async (req, res, next) => { try {
+  const stats = await q(`SELECT (SELECT COUNT(*) FROM tickets)::int AS tickets,
+    (SELECT COUNT(*) FROM tickets WHERE status='OPEN')::int AS open,
+    (SELECT COUNT(*) FROM tickets WHERE status='IN_PROGRESS')::int AS progress,
+    (SELECT COUNT(*) FROM tickets WHERE status='COMPLETED')::int AS completed,
+    (SELECT COUNT(*) FROM items)::int AS items,
+    (SELECT COUNT(*) FROM users WHERE active=1)::int AS users`);
+  const recent = await q('SELECT * FROM tickets ORDER BY id DESC LIMIT 7');
+  res.json({ stats: stats.rows[0], recent: recent.rows });
+} catch (e) { next(e); } });
+
+app.get('/api/users', admin, async (req,res,next)=>{try{res.json((await q('SELECT id,rfid,name,role,active,created_at FROM users ORDER BY id DESC')).rows);}catch(e){next(e);}});
+app.post('/api/users', admin, async (req,res,next)=>{try{
+  const rfid=clean(req.body.rfid,30),name=clean(req.body.name,80),role=clean(req.body.role,20);
+  if(!digits(rfid)||rfid==='0'||!validText(name,80)||!['ADMIN','TECHNICIAN'].includes(role)) return res.status(400).json({error:'Check the RFID, name and role.'});
+  const result=await q('INSERT INTO users (rfid,name,role) VALUES ($1,$2,$3) RETURNING id',[rfid,name,role]);
+  await log(req,'CREATE','RFID',result.rows[0].id,`${name} (${role})`);res.json({ok:true});
+}catch(e){if(e.code==='23505')return res.status(409).json({error:'That RFID is already registered.'});next(e);}});
+app.delete('/api/users/:id',admin,async(req,res,next)=>{try{
+  const id=Number(req.params.id),target=(await q('SELECT * FROM users WHERE id=$1',[id])).rows[0];
+  if(!target)return res.status(404).json({error:'Account not found.'});
+  if(Number(target.id)===Number(req.session.user.id))return res.status(400).json({error:'You cannot delete your active account.'});
+  const count=(await q('SELECT COUNT(*)::int AS n FROM users WHERE active=1')).rows[0].n;
+  if(count<=1)return res.status(400).json({error:'The last active account cannot be removed.'});
+  await q('UPDATE users SET active=0 WHERE id=$1',[id]);await log(req,'DISABLE','RFID',id,target.name);res.json({ok:true});
+}catch(e){next(e);}});
+
+app.get('/api/items',auth,async(req,res,next)=>{try{res.json((await q('SELECT i.*,u.name AS created_by_name FROM items i LEFT JOIN users u ON u.id=i.created_by ORDER BY i.id DESC')).rows);}catch(e){next(e);}});
+app.post('/api/items',admin,async(req,res,next)=>{try{
+  const name=clean(req.body.name,120),date=clean(req.body.date,10)||today(),condition=clean(req.body.condition,40),notes=clean(req.body.notes,1000);
+  if(!validText(name,120)||!/^\d{4}-\d{2}-\d{2}$/.test(date)||!validText(condition,40))return res.status(400).json({error:'Enter a valid item name, date and condition.'});
+  const code=await makeBarcode();const result=await q('INSERT INTO items (barcode,name,date,condition,notes,created_by) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *',[code,name,date,condition,notes,req.session.user.id]);
+  await log(req,'CREATE','ITEM',result.rows[0].id,`${name} / ${code}`);res.json(result.rows[0]);
+}catch(e){next(e);}});
+app.delete('/api/items/:id',admin,async(req,res,next)=>{try{const id=Number(req.params.id),item=(await q('SELECT * FROM items WHERE id=$1',[id])).rows[0];if(!item)return res.status(404).json({error:'Item not found.'});await q('DELETE FROM items WHERE id=$1',[id]);await log(req,'DELETE','ITEM',id,item.name);res.json({ok:true});}catch(e){next(e);}});
+app.get('/api/items/scan/:code',auth,async(req,res,next)=>{try{const item=(await q('SELECT * FROM items WHERE barcode=$1',[clean(req.params.code,30)])).rows[0];if(!item)return res.status(404).json({error:'No registered item matches that barcode.'});res.json(item);}catch(e){next(e);}});
+
+app.get('/api/tickets',auth,async(req,res,next)=>{try{const rows=(await q('SELECT t.*,u.name AS technician_name FROM tickets t LEFT JOIN users u ON u.id=t.assigned_to ORDER BY t.id DESC')).rows;res.json(req.session.user.role==='ADMIN'?rows:rows.filter(t=>Number(t.created_by)===Number(req.session.user.id)||Number(t.assigned_to)===Number(req.session.user.id)));}catch(e){next(e);}});
+app.post('/api/tickets',auth,async(req,res,next)=>{try{
+  const department=clean(req.body.department,80),room=clean(req.body.room,40),phone=clean(req.body.phone,30),request=clean(req.body.request,1500),priority=clean(req.body.priority,10);
+  if(!validText(department,80)||!validText(room,40)||!/^[-+() 0-9]{7,30}$/.test(phone)||!validText(request,1500)||!['HIGH','NORMAL','LOW'].includes(priority))return res.status(400).json({error:'Please check all ticket fields.'});
+  const assignedTo=Number(req.body.assignedTo)||null;
+  if(assignedTo&&!(await q("SELECT 1 FROM users WHERE id=$1 AND role='TECHNICIAN' AND active=1",[assignedTo])).rowCount)return res.status(400).json({error:'Selected technician is not available.'});
+  const code=await makeBarcode();const result=await q(`INSERT INTO tickets (request,assignee,priority,date,status,receipt_barcode,department,room,phone,assigned_to,created_by) VALUES ($1,$2,$3,$4,'OPEN',$5,$6,$7,$8,$9,$10) RETURNING *`,[request,req.session.user.name,priority,today(),code,department,room,phone,assignedTo,req.session.user.id]);
+  await log(req,'CREATE','TICKET',result.rows[0].id,`New ticket / ${department} / ${priority}`);res.json(result.rows[0]);
+}catch(e){next(e);}});
+app.patch('/api/tickets/:id',auth,async(req,res,next)=>{try{
+  const id=Number(req.params.id),ticket=(await q('SELECT * FROM tickets WHERE id=$1',[id])).rows[0];if(!ticket)return res.status(404).json({error:'Ticket not found.'});
+  if(req.session.user.role!=='ADMIN'&&Number(ticket.created_by)!==Number(req.session.user.id)&&Number(ticket.assigned_to)!==Number(req.session.user.id))return res.status(403).json({error:'You cannot update this ticket.'});
+  const status=clean(req.body.status,20);if(!['OPEN','IN_PROGRESS','COMPLETED'].includes(status))return res.status(400).json({error:'Invalid ticket status.'});
+  const assignedTo=req.body.assignedTo===undefined?ticket.assigned_to:(Number(req.body.assignedTo)||null);
+  if(req.session.user.role!=='ADMIN'&&Number(assignedTo||0)!==Number(ticket.assigned_to||0))return res.status(403).json({error:'Only administrators can reassign tickets.'});
+  if(assignedTo&&!(await q("SELECT 1 FROM users WHERE id=$1 AND role='TECHNICIAN' AND active=1",[assignedTo])).rowCount)return res.status(400).json({error:'Technician not found.'});
+  await q('UPDATE tickets SET status=$1,assigned_to=$2,updated_at=NOW() WHERE id=$3',[status,assignedTo,id]);await log(req,'UPDATE','TICKET',id,`Status: ${ticket.status} → ${status}`);res.json((await q('SELECT * FROM tickets WHERE id=$1',[id])).rows[0]);
+}catch(e){next(e);}});
+app.get('/api/receipts/:code',auth,async(req,res,next)=>{try{const t=(await q('SELECT * FROM tickets WHERE receipt_barcode=$1',[clean(req.params.code,30)])).rows[0];if(!t)return res.status(404).json({error:'No saved receipt matches that barcode.'});if(req.session.user.role!=='ADMIN'&&Number(t.created_by)!==Number(req.session.user.id)&&Number(t.assigned_to)!==Number(req.session.user.id))return res.status(403).json({error:'You cannot view this receipt.'});res.json(t);}catch(e){next(e);}});
+app.get('/api/technicians',auth,async(req,res,next)=>{try{res.json((await q("SELECT id,name FROM users WHERE role='TECHNICIAN' AND active=1 ORDER BY name")).rows);}catch(e){next(e);}});
+app.get('/api/logs',admin,async(req,res,next)=>{try{res.json((await q('SELECT * FROM activity_logs ORDER BY id DESC LIMIT 500')).rows);}catch(e){next(e);}});
+
+app.get('/api/export/:type.xlsx',admin,async(req,res,next)=>{try{
+  const type=req.params.type,configs={tickets:{sql:'SELECT id,request,assignee,priority,date,status,receipt_barcode,department,room,phone FROM tickets ORDER BY id DESC',title:'Service Tickets'},items:{sql:'SELECT barcode,name,date,condition,notes FROM items ORDER BY id DESC',title:'Asset Inventory'},users:{sql:'SELECT rfid,name,role,active,created_at FROM users ORDER BY id DESC',title:'RFID Accounts'},logs:{sql:'SELECT user_name,action,entity_type,entity_id,details,created_at FROM activity_logs ORDER BY id DESC',title:'Activity Logs'}};
+  if(!configs[type])return res.status(404).json({error:'Unknown report.'});const rows=(await q(configs[type].sql)).rows;const wb=new ExcelJS.Workbook(),ws=wb.addWorksheet(configs[type].title);ws.columns=rows.length?Object.keys(rows[0]).map(k=>({header:k.toUpperCase().replaceAll('_',' '),key:k,width:Math.max(16,k.length+4)})):[{header:'NO RECORDS',key:'empty',width:20}];ws.addRows(rows);ws.getRow(1).font={bold:true,color:{argb:'FFFFFFFF'}};ws.getRow(1).fill={type:'pattern',pattern:'solid',fgColor:{argb:'FF1D3760'}};ws.views=[{state:'frozen',ySplit:1}];res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');res.setHeader('Content-Disposition',`attachment; filename="${type}-report-${today()}.xlsx"`);await wb.xlsx.write(res);res.end();
+}catch(e){next(e);}});
+app.get('/api/export/:type.pdf',admin,async(req,res,next)=>{try{
+  const type=req.params.type,configs={tickets:{sql:'SELECT id,request,assignee,priority,date,status,department,room,phone FROM tickets ORDER BY id DESC',title:'Service Tickets'},items:{sql:'SELECT barcode,name,date,condition FROM items ORDER BY id DESC',title:'Asset Inventory'},users:{sql:'SELECT rfid,name,role,active FROM users ORDER BY id DESC',title:'RFID Accounts'},logs:{sql:'SELECT user_name,action,entity_type,entity_id,details,created_at FROM activity_logs ORDER BY id DESC',title:'Activity Logs'}};
+  if(!configs[type])return res.status(404).json({error:'Unknown report.'});const rows=(await q(configs[type].sql)).rows;const doc=new PDFDocument({size:'A4',margin:40,layout:'landscape'});res.setHeader('Content-Type','application/pdf');res.setHeader('Content-Disposition',`attachment; filename="${type}-report-${today()}.pdf"`);doc.pipe(res);doc.fontSize(18).fillColor('#172b4d').text('IT SERVICE DESK',{continued:true}).fontSize(10).fillColor('#64748b').text('     MANAGEMENT REPORT');doc.moveDown(.4);doc.fontSize(15).fillColor('#172b4d').text(configs[type].title);doc.fontSize(9).fillColor('#64748b').text(`Generated ${new Date().toLocaleString()}  |  Records: ${rows.length}`);doc.moveDown();
+  if(!rows.length)doc.text('No records found.');else{const keys=Object.keys(rows[0]),usable=doc.page.width-doc.page.margins.left-doc.page.margins.right,colW=usable/keys.length;const drawHeader=()=>{const y=doc.y;keys.forEach((k,i)=>doc.fontSize(7).fillColor('#fff').rect(doc.page.margins.left+i*colW,y,colW,24).fill('#1d3760').fillColor('#fff').text(k.replaceAll('_',' ').toUpperCase(),doc.page.margins.left+i*colW+4,y+7,{width:colW-8,height:12,ellipsis:true}));doc.y=y+28;};drawHeader();rows.forEach(row=>{const maxH=Math.max(...keys.map(k=>doc.heightOfString(String(row[k]??''),{width:colW-8,fontSize:7})))+10;if(doc.y+maxH>doc.page.height-doc.page.margins.bottom){doc.addPage();drawHeader();}const y=doc.y;keys.forEach((k,i)=>{doc.rect(doc.page.margins.left+i*colW,y,colW,maxH).stroke('#dce3ed');doc.fontSize(7).fillColor('#243247').text(String(row[k]??''),doc.page.margins.left+i*colW+4,y+5,{width:colW-8,height:maxH-8,ellipsis:true});});doc.y=y+maxH;});}doc.end();
+}catch(e){next(e);}});
+app.get('/api/health',async(req,res)=>{try{await q('SELECT 1');res.json({ok:true,storage:'PostgreSQL'});}catch(e){res.status(503).json({ok:false,error:'Database unavailable'});}});
+app.use((err,req,res,next)=>{console.error(err);if(res.headersSent)return next(err);res.status(500).json({error:'Server error. Check the server logs.'});});
+
+initDb().then(()=>app.listen(PORT,'0.0.0.0',()=>console.log(`IT Service Desk running on port ${PORT}`))).catch(err=>{console.error('Database initialization failed:',err);process.exit(1);});
