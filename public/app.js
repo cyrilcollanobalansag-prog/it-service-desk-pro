@@ -49,7 +49,7 @@ function wirePage(){
  $('#printAll')?.addEventListener('click',()=>printLabels(cache.items));
  $$('[data-receipt]').forEach(b=>b.onclick=()=>{const t=cache.tickets.find(x=>x.id===Number(b.dataset.receipt));if(t)printReceipt(t)});
  $('[data-status]').forEach(b=>b.onclick=()=>updateStatus(b.dataset.status,b.dataset.next));
- $('[data-claim]').forEach(b=>b.onclick=()=>claimTicket(b.dataset.claim));
+ $('[data-claim]').forEach(b=>b.addEventListener('click',()=>claimTicket(b.dataset.claim)));
  $$('[data-assign]').forEach(b=>b.onclick=()=>assignTicket(b.dataset.assign));
  $$('[data-printcode]').forEach(b=>b.onclick=()=>printBarcode(b.dataset.printcode));
  $$('[data-deleteitem]').forEach(b=>b.onclick=()=>deleteItem(b.dataset.deleteitem));
