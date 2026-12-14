@@ -1,0 +1,21 @@
+{
+  "id": "/?app=technician",
+  "name": "IT Service Desk Pro — Technician",
+  "short_name": "IT Desk",
+  "description": "Technician workspace for IT Service Desk Pro",
+  "start_url": "/?app=technician",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f7f6f0",
+  "theme_color": "#233c3a",
+  "categories": ["business", "productivity"],
+  "icons": [
+    {
+      "src": "/icons/technician-app.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
