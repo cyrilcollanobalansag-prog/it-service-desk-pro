@@ -262,7 +262,7 @@ app.post('/api/items',admin,async(req,res,next)=>{try{
 app.delete('/api/items/:id',admin,async(req,res,next)=>{try{const id=Number(req.params.id),item=(await q('SELECT * FROM items WHERE id=$1',[id])).rows[0];if(!item)return res.status(404).json({error:'Item not found.'});await q('DELETE FROM items WHERE id=$1',[id]);await log(req,'DELETE','ITEM',id,item.name);res.json({ok:true});}catch(e){next(e);}});
 app.get('/api/items/scan/:code',auth,async(req,res,next)=>{try{const item=(await q('SELECT * FROM items WHERE barcode=$1',[clean(req.params.code,30)])).rows[0];if(!item)return res.status(404).json({error:'No registered item matches that barcode.'});res.json(item);}catch(e){next(e);}});
 
-app.get('/api/tickets',auth,async(req,res,next)=>{try{const rows=(await q('SELECT t.*,u.name AS technician_name FROM tickets t LEFT JOIN users u ON u.id=t.assigned_to ORDER BY t.id DESC')).rows;res.json(req.session.user.role==='ADMIN'?rows:rows.filter(t=>Number(t.created_by)===Number(req.session.user.id)||Number(t.assigned_to)===Number(req.session.user.id)));}catch(e){next(e);}});
+app.get('/api/tickets',auth,async(req,res,next)=>{try{const u=req.session.user;const sql=u.role==='ADMIN'?'SELECT t.*,u.name AS technician_name FROM tickets t LEFT JOIN users u ON u.id=t.assigned_to ORDER BY t.id DESC':'SELECT t.*,u.name AS technician_name FROM tickets t LEFT JOIN users u ON u.id=t.assigned_to WHERE t.created_by=$1 OR t.assigned_to=$1 OR (t.assigned_to IS NULL AND t.status<>'COMPLETED') ORDER BY t.id DESC';const params=u.role==='ADMIN'?[]:[u.id];res.json((await q(sql,params)).rows);}catch(e){next(e);}});
 app.post('/api/tickets',auth,async(req,res,next)=>{try{
   const department=clean(req.body.department,80),room=clean(req.body.room,40),phone=clean(req.body.phone,30),request=clean(req.body.request,1500),priority=clean(req.body.priority,10);
   if(!validText(department,80)||!validText(room,40)||!/^[-+() 0-9]{7,30}$/.test(phone)||!validText(request,1500)||!['HIGH','NORMAL','LOW'].includes(priority))return res.status(400).json({error:'Please check all ticket fields.'});
@@ -273,6 +273,18 @@ app.post('/api/tickets',auth,async(req,res,next)=>{try{
   await q('INSERT INTO ticket_history (ticket_id,user_id,user_name,action,details) VALUES ($1,$2,$3,$4,$5)',[result.rows[0].id,req.session.user.id,req.session.user.name,'TICKET_CREATED','Ticket created with '+priority+' priority']);
   if(assignedTo) await q('INSERT INTO notifications (user_id,ticket_id,title,message) VALUES ($1,$2,$3,$4)',[assignedTo,result.rows[0].id,'New ticket assigned','Ticket #'+result.rows[0].id+' has been assigned to you.']);
   res.json(result.rows[0]);
+}catch(e){next(e);}});
+app.post('/api/tickets/:id/claim',auth,async(req,res,next)=>{try{
+  if(req.session.user.role!=='TECHNICIAN')return res.status(403).json({error:'Only technicians can claim available tickets.'});
+  const id=Number(req.params.id);
+  if(!Number.isSafeInteger(id)||id<1)return res.status(400).json({error:'Invalid ticket ID.'});
+  const claimed=await q("UPDATE tickets SET assigned_to=$1,updated_at=NOW() WHERE id=$2 AND assigned_to IS NULL AND status<>'COMPLETED' RETURNING *",[req.session.user.id,id]);
+  if(!claimed.rowCount)return res.status(409).json({error:'This ticket is no longer available. Refresh the list and try another.'});
+  await q('INSERT INTO ticket_history (ticket_id,user_id,user_name,action,details) VALUES ($1,$2,$3,$4,$5)',[id,req.session.user.id,req.session.user.name,'TICKET_CLAIMED','Claimed by '+req.session.user.name]);
+  await log(req,'CLAIM','TICKET',id,'Technician claimed an available ticket');
+  const admins=await q("SELECT id FROM users WHERE role='ADMIN' AND active=1");
+  for(const person of admins.rows)await q('INSERT INTO notifications (user_id,ticket_id,title,message) VALUES ($1,$2,$3,$4)',[person.id,id,'Available ticket claimed','Ticket #'+id+' was claimed by '+req.session.user.name+'.']);
+  res.json(claimed.rows[0]);
 }catch(e){next(e);}});
 app.patch('/api/tickets/:id',auth,async(req,res,next)=>{try{
   const id=Number(req.params.id),ticket=(await q('SELECT * FROM tickets WHERE id=$1',[id])).rows[0];if(!ticket)return res.status(404).json({error:'Ticket not found.'});
