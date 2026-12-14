@@ -3,7 +3,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">\n  <meta name="theme-color" content="#233c3a">\n  <meta name="description" content="Technician workspace for IT Service Desk Pro">\n  <link rel="manifest" href="/manifest.webmanifest">\n  <link rel="icon" href="/icons/technician-app.svg" type="image/svg+xml">
   <title>IT Service Desk Pro</title>
   <link rel="stylesheet" href="/style.css">
   <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"></script>
@@ -103,6 +103,6 @@
   </div>
 </div>
 
-<script src="/app.js"></script>
+<script src="/app.js"></script>\n<script>\n  if ("serviceWorker" in navigator) {\n    window.addEventListener("load", () => {\n      navigator.serviceWorker.register("/sw.js").catch(error => console.error("PWA setup failed:", error));\n    });\n  }\n</script>
 </body>
 </html>
