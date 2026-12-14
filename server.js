@@ -120,6 +120,8 @@ app.post('/api/login', loginLimiter, async (req, res, next) => {
       if (!verifyAdminPassword(typeof req.body.password === 'string' ? req.body.password : '', expectedPassword)) {
         return res.status(401).json({ error: 'Administrator password is incorrect.' });
       }
+    } else if (typeof req.body.password === 'string' && req.body.password.length > 0) {
+      return res.status(400).json({ error: 'Only administrators can enter a password. Leave the password field blank for technician login.' });
     }
     req.session.regenerate(async err => {
       if (err) return res.status(500).json({ error: 'Could not start session.' });
