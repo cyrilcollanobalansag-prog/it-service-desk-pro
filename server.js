@@ -73,6 +73,9 @@ async function initDb() {
     event_type TEXT NOT NULL, details TEXT NOT NULL DEFAULT '', ip_address TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`);
+  await q(`CREATE TABLE IF NOT EXISTS notifications (id BIGSERIAL PRIMARY KEY,user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,ticket_id BIGINT REFERENCES tickets(id) ON DELETE CASCADE,title TEXT NOT NULL,message TEXT NOT NULL,read_at TIMESTAMPTZ,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+  await q(`CREATE TABLE IF NOT EXISTS ticket_comments (id BIGSERIAL PRIMARY KEY,ticket_id BIGINT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,user_id BIGINT REFERENCES users(id) ON DELETE SET NULL,user_name TEXT NOT NULL,role TEXT NOT NULL,comment TEXT NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+  await q(`CREATE TABLE IF NOT EXISTS ticket_history (id BIGSERIAL PRIMARY KEY,ticket_id BIGINT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,user_id BIGINT REFERENCES users(id) ON DELETE SET NULL,user_name TEXT NOT NULL,action TEXT NOT NULL,details TEXT NOT NULL DEFAULT '',created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
   const credential = await q('SELECT id FROM admin_credentials WHERE id=1');
   if (!credential.rowCount && process.env.ADMIN_PASSWORD) {
     await q('INSERT INTO admin_credentials (id,password_hash) VALUES (1,$1)', [hashAdminPassword(process.env.ADMIN_PASSWORD)]);
@@ -227,13 +230,9 @@ app.post('/api/logout', auth, async (req, res, next) => { try { await q("INSERT 
 app.get('/api/me', (req, res) => res.json({ user: req.session.user || null }));
 
 app.get('/api/dashboard', auth, async (req, res, next) => { try {
-  const stats = await q(`SELECT (SELECT COUNT(*) FROM tickets)::int AS tickets,
-    (SELECT COUNT(*) FROM tickets WHERE status='OPEN')::int AS open,
-    (SELECT COUNT(*) FROM tickets WHERE status='IN_PROGRESS')::int AS progress,
-    (SELECT COUNT(*) FROM tickets WHERE status='COMPLETED')::int AS completed,
-    (SELECT COUNT(*) FROM items)::int AS items,
-    (SELECT COUNT(*) FROM users WHERE active=1)::int AS users`);
-  const recent = await q('SELECT * FROM tickets ORDER BY id DESC LIMIT 7');
+  const isAdmin = req.session.user.role === 'ADMIN';
+  const stats = isAdmin ? await q(`SELECT (SELECT COUNT(*) FROM tickets)::int AS tickets,(SELECT COUNT(*) FROM tickets WHERE status='OPEN')::int AS open,(SELECT COUNT(*) FROM tickets WHERE status='IN_PROGRESS')::int AS progress,(SELECT COUNT(*) FROM tickets WHERE status='COMPLETED')::int AS completed,(SELECT COUNT(*) FROM items)::int AS items,(SELECT COUNT(*) FROM users WHERE active=1)::int AS users`) : await q(`SELECT COUNT(*)::int AS tickets,COUNT(*) FILTER (WHERE status='OPEN')::int AS open,COUNT(*) FILTER (WHERE status='IN_PROGRESS')::int AS progress,COUNT(*) FILTER (WHERE status='COMPLETED')::int AS completed,0::int AS items,0::int AS users FROM tickets WHERE assigned_to=$1`,[req.session.user.id]);
+  const recent = isAdmin ? await q('SELECT t.*,u.name AS technician_name FROM tickets t LEFT JOIN users u ON u.id=t.assigned_to ORDER BY t.id DESC LIMIT 7') : await q('SELECT t.*,u.name AS technician_name FROM tickets t LEFT JOIN users u ON u.id=t.assigned_to WHERE t.assigned_to=$1 ORDER BY t.id DESC LIMIT 7',[req.session.user.id]);
   res.json({ stats: stats.rows[0], recent: recent.rows });
 } catch (e) { next(e); } });
 
@@ -270,7 +269,10 @@ app.post('/api/tickets',auth,async(req,res,next)=>{try{
   const assignedTo=Number(req.body.assignedTo)||null;
   if(assignedTo&&!(await q("SELECT 1 FROM users WHERE id=$1 AND role='TECHNICIAN' AND active=1",[assignedTo])).rowCount)return res.status(400).json({error:'Selected technician is not available.'});
   const code=await makeBarcode();const result=await q(`INSERT INTO tickets (request,assignee,priority,date,status,receipt_barcode,department,room,phone,assigned_to,created_by) VALUES ($1,$2,$3,$4,'OPEN',$5,$6,$7,$8,$9,$10) RETURNING *`,[request,req.session.user.name,priority,today(),code,department,room,phone,assignedTo,req.session.user.id]);
-  await log(req,'CREATE','TICKET',result.rows[0].id,`New ticket / ${department} / ${priority}`);res.json(result.rows[0]);
+  await log(req,'CREATE','TICKET',result.rows[0].id,`New ticket / ${department} / ${priority}`);
+  await q('INSERT INTO ticket_history (ticket_id,user_id,user_name,action,details) VALUES ($1,$2,$3,$4,$5)',[result.rows[0].id,req.session.user.id,req.session.user.name,'TICKET_CREATED','Ticket created with '+priority+' priority']);
+  if(assignedTo) await q('INSERT INTO notifications (user_id,ticket_id,title,message) VALUES ($1,$2,$3,$4)',[assignedTo,result.rows[0].id,'New ticket assigned','Ticket #'+result.rows[0].id+' has been assigned to you.']);
+  res.json(result.rows[0]);
 }catch(e){next(e);}});
 app.patch('/api/tickets/:id',auth,async(req,res,next)=>{try{
   const id=Number(req.params.id),ticket=(await q('SELECT * FROM tickets WHERE id=$1',[id])).rows[0];if(!ticket)return res.status(404).json({error:'Ticket not found.'});
@@ -279,10 +281,21 @@ app.patch('/api/tickets/:id',auth,async(req,res,next)=>{try{
   const assignedTo=req.body.assignedTo===undefined?ticket.assigned_to:(Number(req.body.assignedTo)||null);
   if(req.session.user.role!=='ADMIN'&&Number(assignedTo||0)!==Number(ticket.assigned_to||0))return res.status(403).json({error:'Only administrators can reassign tickets.'});
   if(assignedTo&&!(await q("SELECT 1 FROM users WHERE id=$1 AND role='TECHNICIAN' AND active=1",[assignedTo])).rowCount)return res.status(400).json({error:'Technician not found.'});
-  await q('UPDATE tickets SET status=$1,assigned_to=$2,updated_at=NOW() WHERE id=$3',[status,assignedTo,id]);await log(req,'UPDATE','TICKET',id,`Status: ${ticket.status} → ${status}`);res.json((await q('SELECT * FROM tickets WHERE id=$1',[id])).rows[0]);
+  const oldAssignee=Number(ticket.assigned_to||0),newAssignee=Number(assignedTo||0);
+  await q('UPDATE tickets SET status=$1,assigned_to=$2,updated_at=NOW() WHERE id=$3',[status,assignedTo,id]);
+  if(ticket.status!==status){await q('INSERT INTO ticket_history (ticket_id,user_id,user_name,action,details) VALUES ($1,$2,$3,$4,$5)',[id,req.session.user.id,req.session.user.name,'STATUS_CHANGED','Status changed from '+ticket.status+' to '+status]);await log(req,'UPDATE','TICKET',id,'Status: '+ticket.status+' → '+status);}
+  if(oldAssignee!==newAssignee){const tech=newAssignee?(await q('SELECT name FROM users WHERE id=$1',[newAssignee])).rows[0]:null;await q('INSERT INTO ticket_history (ticket_id,user_id,user_name,action,details) VALUES ($1,$2,$3,$4,$5)',[id,req.session.user.id,req.session.user.name,'ASSIGNMENT_CHANGED',tech?'Assigned to '+tech.name:'Ticket unassigned']);if(newAssignee)await q('INSERT INTO notifications (user_id,ticket_id,title,message) VALUES ($1,$2,$3,$4)',[newAssignee,id,'Ticket assigned to you','Ticket #'+id+' has been assigned to you.']);}
+  if(status==='COMPLETED'&&ticket.status!=='COMPLETED'){const admins=await q("SELECT id FROM users WHERE role='ADMIN' AND active=1");for(const person of admins.rows)await q('INSERT INTO notifications (user_id,ticket_id,title,message) VALUES ($1,$2,$3,$4)',[person.id,id,'Ticket completed','Ticket #'+id+' was marked complete by '+req.session.user.name+'.']);}
+  res.json((await q('SELECT * FROM tickets WHERE id=$1',[id])).rows[0]);
 }catch(e){next(e);}});
 app.get('/api/receipts/:code',auth,async(req,res,next)=>{try{const t=(await q('SELECT * FROM tickets WHERE receipt_barcode=$1',[clean(req.params.code,30)])).rows[0];if(!t)return res.status(404).json({error:'No saved receipt matches that barcode.'});if(req.session.user.role!=='ADMIN'&&Number(t.created_by)!==Number(req.session.user.id)&&Number(t.assigned_to)!==Number(req.session.user.id))return res.status(403).json({error:'You cannot view this receipt.'});res.json(t);}catch(e){next(e);}});
 app.get('/api/technicians',auth,async(req,res,next)=>{try{res.json((await q("SELECT id,name FROM users WHERE role='TECHNICIAN' AND active=1 ORDER BY name")).rows);}catch(e){next(e);}});
+app.get('/api/notifications',auth,async(req,res,next)=>{try{res.json((await q('SELECT id,ticket_id,title,message,read_at,created_at FROM notifications WHERE user_id=$1 ORDER BY id DESC LIMIT 40',[req.session.user.id])).rows);}catch(e){next(e);}});
+app.patch('/api/notifications/:id/read',auth,async(req,res,next)=>{try{await q('UPDATE notifications SET read_at=NOW() WHERE id=$1 AND user_id=$2',[Number(req.params.id),req.session.user.id]);res.json({ok:true});}catch(e){next(e);}});
+async function ticketAccess(req,id){const ticket=(await q('SELECT * FROM tickets WHERE id=$1',[id])).rows[0];if(!ticket)return {ticket:null,allowed:false};const u=req.session.user;return {ticket,allowed:u.role==='ADMIN'||Number(ticket.created_by)===Number(u.id)||Number(ticket.assigned_to)===Number(u.id)};}
+app.get('/api/tickets/:id/comments',auth,async(req,res,next)=>{try{const a=await ticketAccess(req,Number(req.params.id));if(!a.ticket)return res.status(404).json({error:'Ticket not found.'});if(!a.allowed)return res.status(403).json({error:'You cannot view this ticket.'});res.json((await q('SELECT id,user_name,role,comment,created_at FROM ticket_comments WHERE ticket_id=$1 ORDER BY id ASC',[a.ticket.id])).rows);}catch(e){next(e);}});
+app.post('/api/tickets/:id/comments',auth,async(req,res,next)=>{try{const a=await ticketAccess(req,Number(req.params.id));if(!a.ticket)return res.status(404).json({error:'Ticket not found.'});if(!a.allowed)return res.status(403).json({error:'You cannot comment on this ticket.'});const comment=clean(req.body.comment,1200);if(!validText(comment,1200))return res.status(400).json({error:'Write a comment of up to 1,200 characters.'});const r=await q('INSERT INTO ticket_comments (ticket_id,user_id,user_name,role,comment) VALUES ($1,$2,$3,$4,$5) RETURNING id,user_name,role,comment,created_at',[a.ticket.id,req.session.user.id,req.session.user.name,req.session.user.role,comment]);await q('INSERT INTO ticket_history (ticket_id,user_id,user_name,action,details) VALUES ($1,$2,$3,$4,$5)',[a.ticket.id,req.session.user.id,req.session.user.name,'COMMENT_ADDED','Added a progress note']);res.json(r.rows[0]);}catch(e){next(e);}});
+app.get('/api/tickets/:id/history',auth,async(req,res,next)=>{try{const a=await ticketAccess(req,Number(req.params.id));if(!a.ticket)return res.status(404).json({error:'Ticket not found.'});if(!a.allowed)return res.status(403).json({error:'You cannot view this ticket.'});res.json((await q('SELECT id,user_name,action,details,created_at FROM ticket_history WHERE ticket_id=$1 ORDER BY id DESC LIMIT 100',[a.ticket.id])).rows);}catch(e){next(e);}});
 app.get('/api/logs',admin,async(req,res,next)=>{try{res.json((await q('SELECT * FROM activity_logs ORDER BY id DESC LIMIT 500')).rows);}catch(e){next(e);}});
 app.get('/api/admin/security-events',admin,async(req,res,next)=>{try{res.json((await q('SELECT id,rfid,user_name,event_type,details,ip_address,created_at FROM security_events ORDER BY id DESC LIMIT 200')).rows);}catch(e){next(e);}});
 
