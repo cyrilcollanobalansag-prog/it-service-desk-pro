@@ -12,6 +12,7 @@ function showApp(){$('#login').classList.add('hidden');$('#shell').classList.rem
 $('#loginForm').addEventListener('submit',async e=>{e.preventDefault();$('#loginError').textContent='';try{const x=await api('/api/login',{method:'POST',body:JSON.stringify({rfid:$('#rfid').value.trim(),password:$('#password').value})});me=x.user;$('#rfid').value='';$('#password').value='';showApp()}catch(err){$('#loginError').textContent=err.message}});
 $('#logout').onclick=async()=>{try{await api('/api/logout',{method:'POST'})}catch{}if(notificationTimer)clearInterval(notificationTimer);me=null;showLogin()};
 $('#nav').addEventListener('click',e=>{const b=e.target.closest('[data-page]');if(b){page=b.dataset.page;search='';render()}});
+$('#view').addEventListener('click',e=>{const b=e.target.closest('[data-claim]');if(b){e.preventDefault();claimTicket(b.dataset.claim)}});
 $('#mobileMenu').onclick=()=>$('.sidebar').classList.toggle('mobile-open');
 $('#notificationButton')?.addEventListener('click',toggleNotifications);
 async function render(){nav();$('#pageTitle').textContent=({dashboard:'Dashboard',tickets:'Service Tickets',assets:'Asset Inventory',rfids:'RFID Accounts',scanItem:'Equipment Scanner',scanReceipt:'Receipt Retrieval',reports:'Reports & Exports',logs:'Activity Logs',security:'Security'})[page];$('#date').textContent=dateText();const views={dashboard:dashboardPage,tickets:ticketsPage,assets:assetsPage,rfids:rfidsPage,scanItem:scanItemPage,scanReceipt:scanReceiptPage,reports:reportsPage,logs:logsPage,security:securityPage};try{$('#view').innerHTML=await views[page]()}catch(e){$('#view').innerHTML=`<div class="panel error">${esc(e.message)}</div>`}wirePage();}
@@ -49,7 +50,7 @@ function wirePage(){
  $('#printAll')?.addEventListener('click',()=>printLabels(cache.items));
  $$('[data-receipt]').forEach(b=>b.onclick=()=>{const t=cache.tickets.find(x=>x.id===Number(b.dataset.receipt));if(t)printReceipt(t)});
  $('[data-status]').forEach(b=>b.onclick=()=>updateStatus(b.dataset.status,b.dataset.next));
-  document.querySelectorAll('[data-claim]').forEach(b=>b.addEventListener('click',()=>claimTicket(b.dataset.claim)));
+  
  $$('[data-assign]').forEach(b=>b.onclick=()=>assignTicket(b.dataset.assign));
  $$('[data-printcode]').forEach(b=>b.onclick=()=>printBarcode(b.dataset.printcode));
  $$('[data-deleteitem]').forEach(b=>b.onclick=()=>deleteItem(b.dataset.deleteitem));
