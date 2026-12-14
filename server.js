@@ -64,6 +64,15 @@ async function initDb() {
     password_hash TEXT NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`);
+  await q(`CREATE TABLE IF NOT EXISTS login_failures (
+    rfid TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until TIMESTAMPTZ, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`);
+  await q(`CREATE TABLE IF NOT EXISTS security_events (
+    id BIGSERIAL PRIMARY KEY, rfid TEXT NOT NULL DEFAULT '', user_name TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL, details TEXT NOT NULL DEFAULT '', ip_address TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`);
   const credential = await q('SELECT id FROM admin_credentials WHERE id=1');
   if (!credential.rowCount && process.env.ADMIN_PASSWORD) {
     await q('INSERT INTO admin_credentials (id,password_hash) VALUES (1,$1)', [hashAdminPassword(process.env.ADMIN_PASSWORD)]);
@@ -87,7 +96,8 @@ app.use(session({
   secret: process.env.SESSION_SECRET,
   resave: false,
   saveUninitialized: false,
-  cookie: { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 8 * 60 * 60 * 1000 }
+  rolling: true,
+  cookie: { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 15 * 60 * 1000 }
 }));
 app.use(express.static(path.join(__dirname, 'public')));
 const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: 'draft-7', legacyHeaders: false });
@@ -114,6 +124,28 @@ function verifyAdminPassword(input, expected) {
   const expectedBuffer = Buffer.from(expected, 'utf8');
   return inputBuffer.length === expectedBuffer.length && crypto.timingSafeEqual(inputBuffer, expectedBuffer);
 }
+async function recordSecurityEvent(req, eventType, rfid = '', userName = '', details = '') {
+  await q('INSERT INTO security_events (rfid,user_name,event_type,details,ip_address) VALUES ($1,$2,$3,$4,$5)',
+    [clean(rfid,30), clean(userName,80), clean(eventType,40), clean(details,300), clean(req.ip,64)]);
+}
+async function registerLoginFailure(req, rfid, details) {
+  const result = await q(`INSERT INTO login_failures (rfid,attempts,locked_until,updated_at)
+    VALUES ($1,1,NULL,NOW())
+    ON CONFLICT (rfid) DO UPDATE SET
+      attempts = CASE WHEN login_failures.locked_until IS NOT NULL AND login_failures.locked_until <= NOW()
+        THEN 1 ELSE login_failures.attempts + 1 END,
+      locked_until = CASE WHEN
+        (CASE WHEN login_failures.locked_until IS NOT NULL AND login_failures.locked_until <= NOW()
+          THEN 1 ELSE login_failures.attempts + 1 END) >= 5
+        THEN NOW() + INTERVAL '15 minutes' ELSE NULL END,
+      updated_at = NOW()
+    RETURNING attempts, locked_until`, [rfid]);
+  await recordSecurityEvent(req, 'LOGIN_FAILED', rfid, '', details);
+  if (result.rows[0].locked_until) {
+    await recordSecurityEvent(req, 'ACCOUNT_LOCKED', rfid, '', 'RFID locked for 15 minutes after five failed attempts');
+  }
+  return result.rows[0];
+}
 async function makeBarcode() {
   for (;;) {
     const code = String(100000000000 + Math.floor(Math.random() * 900000000000));
@@ -133,23 +165,43 @@ app.post('/api/login', loginLimiter, async (req, res, next) => {
   try {
     const rfid = clean(req.body.rfid, 30);
     if (!digits(rfid)) return res.status(400).json({ error: 'Enter a valid numeric RFID.' });
+
+    const lock = await q('SELECT attempts,locked_until FROM login_failures WHERE rfid=$1', [rfid]);
+    if (lock.rowCount && lock.rows[0].locked_until && new Date(lock.rows[0].locked_until) > new Date()) {
+      const seconds = Math.max(1, Math.ceil((new Date(lock.rows[0].locked_until) - Date.now()) / 1000));
+      await recordSecurityEvent(req, 'LOGIN_BLOCKED', rfid, '', 'Sign-in blocked while RFID lockout is active');
+      return res.status(429).json({ error: `This RFID is temporarily locked. Try again in about ${Math.ceil(seconds / 60)} minute(s).` });
+    }
+
     const result = await q('SELECT id,rfid,name,role,active FROM users WHERE rfid=$1', [rfid]);
     const user = result.rows[0];
-    if (!user || !user.active) return res.status(401).json({ error: 'RFID is not registered or is disabled.' });
+    if (!user || !user.active) {
+      await registerLoginFailure(req, rfid, 'Unknown or disabled RFID');
+      return res.status(401).json({ error: 'RFID or password is incorrect, or the account is disabled.' });
+    }
+
     if (user.role === 'ADMIN') {
       const credential = await q('SELECT password_hash FROM admin_credentials WHERE id=1');
       const password = typeof req.body.password === 'string' ? req.body.password : '';
       if (!credential.rowCount || !verifyStoredAdminPassword(password, credential.rows[0].password_hash)) {
-        return res.status(401).json({ error: 'Administrator password is incorrect or has not been configured.' });
+        const failure = await registerLoginFailure(req, rfid, 'Incorrect administrator password');
+        if (failure.locked_until && new Date(failure.locked_until) > new Date()) {
+          return res.status(429).json({ error: 'Too many failed attempts. This RFID is locked for 15 minutes.' });
+        }
+        return res.status(401).json({ error: 'Administrator password is incorrect.' });
       }
     } else if (typeof req.body.password === 'string' && req.body.password.length > 0) {
+      await registerLoginFailure(req, rfid, 'Password entered for technician RFID');
       return res.status(400).json({ error: 'Only administrators can enter a password. Leave the password field blank for technician login.' });
     }
+
+    await q('DELETE FROM login_failures WHERE rfid=$1', [rfid]);
     req.session.regenerate(async err => {
       if (err) return res.status(500).json({ error: 'Could not start session.' });
       try {
         req.session.user = { id: Number(user.id), rfid: user.rfid, name: user.name, role: user.role };
         await q("INSERT INTO activity_logs (user_id,user_name,action,entity_type,details) VALUES ($1,$2,'LOGIN','SESSION','Signed in')", [user.id, user.name]);
+        await recordSecurityEvent(req, 'LOGIN_SUCCESS', user.rfid, user.name, 'Successful sign-in');
         req.session.save(e => e ? res.status(500).json({ error: 'Could not save session.' }) : res.json({ user: req.session.user }));
       } catch (e) { next(e); }
     });
@@ -171,7 +223,7 @@ app.post('/api/admin/change-password', admin, async (req, res, next) => {
     res.json({ ok: true, message: 'Administrator password changed successfully. Use the new password next time you sign in.' });
   } catch (e) { next(e); }
 });
-app.post('/api/logout', auth, async (req, res, next) => { try { await q("INSERT INTO activity_logs (user_id,user_name,action,entity_type,details) VALUES ($1,$2,'LOGOUT','SESSION','Signed out')", [req.session.user.id, req.session.user.name]); req.session.destroy(() => res.json({ ok: true })); } catch (e) { next(e); } });
+app.post('/api/logout', auth, async (req, res, next) => { try { await q("INSERT INTO activity_logs (user_id,user_name,action,entity_type,details) VALUES ($1,$2,'LOGOUT','SESSION','Signed out')", [req.session.user.id, req.session.user.name]); await recordSecurityEvent(req, 'LOGOUT', req.session.user.rfid, req.session.user.name, 'User signed out'); req.session.destroy(() => res.json({ ok: true })); } catch (e) { next(e); } });
 app.get('/api/me', (req, res) => res.json({ user: req.session.user || null }));
 
 app.get('/api/dashboard', auth, async (req, res, next) => { try {
@@ -232,6 +284,7 @@ app.patch('/api/tickets/:id',auth,async(req,res,next)=>{try{
 app.get('/api/receipts/:code',auth,async(req,res,next)=>{try{const t=(await q('SELECT * FROM tickets WHERE receipt_barcode=$1',[clean(req.params.code,30)])).rows[0];if(!t)return res.status(404).json({error:'No saved receipt matches that barcode.'});if(req.session.user.role!=='ADMIN'&&Number(t.created_by)!==Number(req.session.user.id)&&Number(t.assigned_to)!==Number(req.session.user.id))return res.status(403).json({error:'You cannot view this receipt.'});res.json(t);}catch(e){next(e);}});
 app.get('/api/technicians',auth,async(req,res,next)=>{try{res.json((await q("SELECT id,name FROM users WHERE role='TECHNICIAN' AND active=1 ORDER BY name")).rows);}catch(e){next(e);}});
 app.get('/api/logs',admin,async(req,res,next)=>{try{res.json((await q('SELECT * FROM activity_logs ORDER BY id DESC LIMIT 500')).rows);}catch(e){next(e);}});
+app.get('/api/admin/security-events',admin,async(req,res,next)=>{try{res.json((await q('SELECT id,rfid,user_name,event_type,details,ip_address,created_at FROM security_events ORDER BY id DESC LIMIT 200')).rows);}catch(e){next(e);}});
 
 app.get('/api/export/:type.xlsx',admin,async(req,res,next)=>{try{
   const type=req.params.type,configs={tickets:{sql:'SELECT id,request,assignee,priority,date,status,receipt_barcode,department,room,phone FROM tickets ORDER BY id DESC',title:'Service Tickets'},items:{sql:'SELECT barcode,name,date,condition,notes FROM items ORDER BY id DESC',title:'Asset Inventory'},users:{sql:'SELECT rfid,name,role,active,created_at FROM users ORDER BY id DESC',title:'RFID Accounts'},logs:{sql:'SELECT user_name,action,entity_type,entity_id,details,created_at FROM activity_logs ORDER BY id DESC',title:'Activity Logs'}};
