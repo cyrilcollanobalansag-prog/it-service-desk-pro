@@ -59,6 +59,15 @@ async function initDb() {
     entity_type TEXT NOT NULL, entity_id TEXT, details TEXT DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL
   )`);
+  await q(`CREATE TABLE IF NOT EXISTS admin_credentials (
+    id SMALLINT PRIMARY KEY CHECK (id = 1),
+    password_hash TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`);
+  const credential = await q('SELECT id FROM admin_credentials WHERE id=1');
+  if (!credential.rowCount && process.env.ADMIN_PASSWORD) {
+    await q('INSERT INTO admin_credentials (id,password_hash) VALUES (1,$1)', [hashAdminPassword(process.env.ADMIN_PASSWORD)]);
+  }
   const { rows } = await q('SELECT COUNT(*)::int AS n FROM users');
   if (!rows[0].n) {
     const rfid = process.env.ADMIN_RFID || '123';
@@ -86,6 +95,19 @@ const today = () => new Date().toISOString().slice(0, 10);
 const clean = (v, max = 500) => String(v ?? '').trim().slice(0, max);
 const digits = v => /^\d{1,30}$/.test(String(v ?? ''));
 const validText = (v, max = 500) => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
+function hashAdminPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return salt + ':' + derived;
+}
+function verifyStoredAdminPassword(input, stored) {
+  if (typeof input !== 'string' || typeof stored !== 'string') return false;
+  const parts = stored.split(':');
+  if (parts.length !== 2 || !/^[a-f0-9]{32}$/.test(parts[0]) || !/^[a-f0-9]{128}$/.test(parts[1])) return false;
+  const actual = crypto.scryptSync(input, parts[0], 64);
+  const expected = Buffer.from(parts[1], 'hex');
+  return crypto.timingSafeEqual(actual, expected);
+}
 function verifyAdminPassword(input, expected) {
   if (typeof input !== 'string' || typeof expected !== 'string') return false;
   const inputBuffer = Buffer.from(input, 'utf8');
@@ -115,10 +137,10 @@ app.post('/api/login', loginLimiter, async (req, res, next) => {
     const user = result.rows[0];
     if (!user || !user.active) return res.status(401).json({ error: 'RFID is not registered or is disabled.' });
     if (user.role === 'ADMIN') {
-      const expectedPassword = process.env.ADMIN_PASSWORD;
-      if (!expectedPassword) return res.status(503).json({ error: 'Administrator password is not configured on the server.' });
-      if (!verifyAdminPassword(typeof req.body.password === 'string' ? req.body.password : '', expectedPassword)) {
-        return res.status(401).json({ error: 'Administrator password is incorrect.' });
+      const credential = await q('SELECT password_hash FROM admin_credentials WHERE id=1');
+      const password = typeof req.body.password === 'string' ? req.body.password : '';
+      if (!credential.rowCount || !verifyStoredAdminPassword(password, credential.rows[0].password_hash)) {
+        return res.status(401).json({ error: 'Administrator password is incorrect or has not been configured.' });
       }
     } else if (typeof req.body.password === 'string' && req.body.password.length > 0) {
       return res.status(400).json({ error: 'Only administrators can enter a password. Leave the password field blank for technician login.' });
@@ -131,6 +153,22 @@ app.post('/api/login', loginLimiter, async (req, res, next) => {
         req.session.save(e => e ? res.status(500).json({ error: 'Could not save session.' }) : res.json({ user: req.session.user }));
       } catch (e) { next(e); }
     });
+  } catch (e) { next(e); }
+});
+app.post('/api/admin/change-password', admin, async (req, res, next) => {
+  try {
+    const currentPassword = typeof req.body.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword = typeof req.body.newPassword === 'string' ? req.body.newPassword : '';
+    if (newPassword.length < 12 || newPassword.length > 128) {
+      return res.status(400).json({ error: 'New password must be at least 12 characters and no more than 128 characters.' });
+    }
+    const credential = await q('SELECT password_hash FROM admin_credentials WHERE id=1');
+    if (!credential.rowCount || !verifyStoredAdminPassword(currentPassword, credential.rows[0].password_hash)) {
+      return res.status(401).json({ error: 'Current administrator password is incorrect.' });
+    }
+    await q('UPDATE admin_credentials SET password_hash=$1, updated_at=NOW() WHERE id=1', [hashAdminPassword(newPassword)]);
+    await log(req, 'CHANGE_PASSWORD', 'ADMIN_SECURITY', req.session.user.id, 'Administrator password changed');
+    res.json({ ok: true, message: 'Administrator password changed successfully. Use the new password next time you sign in.' });
   } catch (e) { next(e); }
 });
 app.post('/api/logout', auth, async (req, res, next) => { try { await q("INSERT INTO activity_logs (user_id,user_name,action,entity_type,details) VALUES ($1,$2,'LOGOUT','SESSION','Signed out')", [req.session.user.id, req.session.user.name]); req.session.destroy(() => res.json({ ok: true })); } catch (e) { next(e); } });
