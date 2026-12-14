@@ -266,12 +266,13 @@ app.get('/api/tickets',auth,async(req,res,next)=>{try{const u=req.session.user;c
 app.post('/api/tickets',auth,async(req,res,next)=>{try{
   const department=clean(req.body.department,80),room=clean(req.body.room,40),phone=clean(req.body.phone,30),request=clean(req.body.request,1500),priority=clean(req.body.priority,10);
   if(!validText(department,80)||!validText(room,40)||!/^[-+() 0-9]{7,30}$/.test(phone)||!validText(request,1500)||!['HIGH','NORMAL','LOW'].includes(priority))return res.status(400).json({error:'Please check all ticket fields.'});
-  const assignedTo=Number(req.body.assignedTo)||null;
+  const assignedTo=req.session.user.role==='ADMIN'?(Number(req.body.assignedTo)||null):null;
   if(assignedTo&&!(await q("SELECT 1 FROM users WHERE id=$1 AND role='TECHNICIAN' AND active=1",[assignedTo])).rowCount)return res.status(400).json({error:'Selected technician is not available.'});
   const code=await makeBarcode();const result=await q(`INSERT INTO tickets (request,assignee,priority,date,status,receipt_barcode,department,room,phone,assigned_to,created_by) VALUES ($1,$2,$3,$4,'OPEN',$5,$6,$7,$8,$9,$10) RETURNING *`,[request,req.session.user.name,priority,today(),code,department,room,phone,assignedTo,req.session.user.id]);
   await log(req,'CREATE','TICKET',result.rows[0].id,`New ticket / ${department} / ${priority}`);
   await q('INSERT INTO ticket_history (ticket_id,user_id,user_name,action,details) VALUES ($1,$2,$3,$4,$5)',[result.rows[0].id,req.session.user.id,req.session.user.name,'TICKET_CREATED','Ticket created with '+priority+' priority']);
   if(assignedTo) await q('INSERT INTO notifications (user_id,ticket_id,title,message) VALUES ($1,$2,$3,$4)',[assignedTo,result.rows[0].id,'New ticket assigned','Ticket #'+result.rows[0].id+' has been assigned to you.']);
+   if(req.session.user.role==='TECHNICIAN'){const admins=await q("SELECT id FROM users WHERE role='ADMIN' AND active=1");for(const person of admins.rows)await q('INSERT INTO notifications (user_id,ticket_id,title,message) VALUES ($1,$2,$3,$4)',[person.id,result.rows[0].id,'Ticket created by technician','Ticket #'+result.rows[0].id+' was created by '+req.session.user.name+'.']);}
   res.json(result.rows[0]);
 }catch(e){next(e);}});
 app.post('/api/tickets/:id/claim',auth,async(req,res,next)=>{try{
