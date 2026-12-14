@@ -15,3 +15,90 @@ body{background:radial-gradient(circle at 92% 4%,#e9eee5 0,transparent 25%),var(
 .notification-panel{position:absolute;z-index:25;right:100px;top:45px;width:min(360px,calc(100vw - 90px));max-height:420px;overflow:auto;background:#fffefa;border:1px solid var(--line);border-radius:14px;box-shadow:0 18px 45px #1d30252b;padding:12px}.notification-head{display:flex;align-items:center;justify-content:space-between;padding:4px 3px 10px}.notification-head b{font:800 13px Manrope}.notification-item{display:block;width:100%;text-align:left;border:0;border-top:1px solid var(--line);background:transparent;padding:12px 8px;color:var(--ink)}.notification-item.unread{background:#f4f7f0}.notification-item b,.notification-item span,.notification-item small{display:block}.notification-item b{font-size:11px}.notification-item span{font-size:11px;color:#718078;margin:5px 0}.notification-item small{font-size:9px;color:#98a39b}
 .detail-top{padding:3px 0 16px;border-bottom:1px solid var(--line);margin-bottom:18px}.detail-top h2{font:800 20px Manrope;margin:6px 0}.detail-top p{font-size:12px;color:var(--muted)}.detail-columns{display:grid;grid-template-columns:1.15fr .85fr;gap:20px}.detail-columns h3{font:800 12px Manrope;margin:0 0 12px}.comment-list,.timeline{max-height:300px;overflow:auto}.comment{padding:12px;border:1px solid var(--line);border-radius:11px;margin-bottom:9px;background:#fffefa}.comment b{font-size:11px}.comment p,.timeline-item p{font-size:11px;line-height:1.6;color:#5f7068;white-space:pre-wrap}.comment small,.timeline-item small{font-size:9px;color:#98a39b}.role-tag{font-size:8px;background:#edf3ec;color:#477d72;border-radius:20px;padding:3px 6px;margin-left:6px}.timeline-item{border-left:2px solid #d9e4d9;padding:0 0 14px 12px;margin-left:5px;position:relative}.timeline-item:before{content:'';position:absolute;left:-5px;top:2px;width:8px;height:8px;border-radius:50%;background:#6f9a7c}.timeline-item b{font-size:10px;text-transform:capitalize}
 @media(max-width:700px){.detail-columns{grid-template-columns:1fr}.top-actions{gap:8px}.notification-panel{right:40px}}
+
+
+/* Mobile-first usability upgrade */
+@media(max-width:700px){
+  .shell{display:block;min-height:100dvh}
+  .sidebar{
+    position:fixed;inset:0 auto 0 0;width:min(290px,86vw);height:100dvh;
+    padding:20px 15px;z-index:50;overflow-y:auto;
+    transform:translateX(-105%);transition:transform .24s ease;
+    box-shadow:none;
+  }
+  .sidebar.mobile-open{
+    width:min(290px,86vw);padding:20px 15px;
+    transform:translateX(0);box-shadow:0 0 0 100vmax rgba(15,28,25,.48);
+  }
+  .sidebar .brand{gap:11px;padding:2px 9px 28px}
+  .sidebar .brand>div:last-child,.sidebar .nav-caption,
+  .sidebar .nav-link .nav-text,.sidebar .userline>div:last-child{display:block}
+  .sidebar .nav-caption{padding:10px 12px}
+  .sidebar .nav-link{justify-content:flex-start;gap:13px;padding:13px 12px}
+  .sidebar .side-bottom{padding:16px 7px 0}
+  .sidebar .userline{justify-content:flex-start}
+  .sidebar .logout{font-size:11px}
+  .sidebar .logout:after{content:none}
+  .main{width:100%;min-height:100dvh}
+  .topbar{height:auto;min-height:64px;padding:10px 13px;gap:8px;position:sticky;top:0;z-index:15}
+  .topbar>div:first-child{min-width:0;display:flex;align-items:center;flex-wrap:wrap}
+  .topbar b{font-size:13px}
+  .topbar small{width:100%;margin-left:35px;font-size:9px}
+  .mobile-menu{display:inline-flex;align-items:center;justify-content:center;width:42px;height:42px;flex:0 0 42px;border-radius:10px;background:#edf3ec;color:#31534e;margin-right:8px}
+  .top-actions{gap:8px}
+  .notification-button{width:42px;height:42px}
+  .top-status{display:none}
+  .notification-panel{position:fixed;top:66px;right:10px;width:min(360px,calc(100vw - 20px));max-height:70dvh}
+  .view{padding:17px 12px 28px}
+  .heading{align-items:stretch;flex-direction:column;gap:12px;margin-bottom:16px}
+  .heading h1{font-size:20px;line-height:1.25}
+  .heading p{font-size:12px;line-height:1.5}
+  .heading>.primary,.heading>.btn{width:100%;min-height:44px}
+  .stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin-bottom:13px}
+  .stat{padding:13px;min-width:0}
+  .stat-top{font-size:10px;gap:6px}
+  .stat-icon{width:30px;height:30px;flex:0 0 30px}
+  .stat h2{font-size:23px;margin:11px 0 3px}
+  .stat small{font-size:9px;line-height:1.35}
+  .two,.split,.detail-columns{grid-template-columns:minmax(0,1fr);gap:12px}
+  .panel{padding:14px;margin-bottom:13px;border-radius:13px}
+  .panel-head{align-items:stretch;flex-direction:column;gap:9px;margin-bottom:13px}
+  .panel-head h3{font-size:13px}
+  .panel-head .search{width:100%;min-width:0}
+  .form-grid{grid-template-columns:minmax(0,1fr);gap:0}
+  .field.full{grid-column:auto}
+  .field input,.field select,.field textarea,.login-card input{font-size:16px;min-height:46px}
+  .field textarea{min-height:105px}
+  .primary,.btn,.logout{min-height:42px}
+  .quick{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .quick button{min-height:46px;padding:10px 8px;white-space:normal}
+  .table-wrap{width:100%;max-width:100%;overflow-x:auto;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;border-radius:8px}
+  .table-wrap table{min-width:680px}
+  .actions{flex-wrap:nowrap}
+  .actions .btn{min-height:38px}
+  .search{width:100%;min-width:0;font-size:16px;min-height:44px}
+  .scanner{max-width:none}
+  .result{padding:13px;overflow-wrap:anywhere}
+  .modal{place-items:end center;padding:0}
+  .modal-card{width:100%;max-height:88dvh;border-radius:18px 18px 0 0;padding:22px 16px calc(20px + env(safe-area-inset-bottom))}
+  .modal-x{position:sticky;float:right;top:0;right:0;z-index:2}
+  .toast{left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));text-align:center}
+  .login-wrap{min-height:100dvh;padding:16px}
+  .login-card{padding:28px 21px;border-radius:20px}
+  .login-card h1{font-size:26px}
+  .detail-columns{gap:16px}
+  .comment-list,.timeline{max-height:240px}
+}
+@media(max-width:380px){
+  .view{padding-left:9px;padding-right:9px}
+  .stats{gap:7px}
+  .stat{padding:10px}
+  .stat h2{font-size:21px}
+  .quick{grid-template-columns:1fr}
+  .topbar{padding-left:9px;padding-right:9px}
+}
+@media(min-width:701px) and (max-width:1050px){
+  .sidebar{width:220px;padding-left:12px;padding-right:12px}
+  .topbar{padding-left:20px;padding-right:20px}
+  .view{padding:22px 20px}
+}
