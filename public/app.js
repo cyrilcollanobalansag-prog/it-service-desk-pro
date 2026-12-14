@@ -43,19 +43,19 @@ async function securityPage(){
 }
 async function logsPage(){cache.logs=await api('/api/logs');return `<div class="heading"><div><h1>Activity Logs</h1><p>Audit trail of logins, account changes, tickets and inventory actions.</p></div></div><section class="panel"><div class="panel-head"><h3>Latest 500 Events</h3><span class="muted">Read-only audit history</span></div><div class="table-wrap"><table><thead><tr><th>DATE</th><th>USER</th><th>ACTION</th><th>RECORD</th><th>ID</th><th>DETAILS</th></tr></thead><tbody>${cache.logs.map(l=>`<tr><td>${esc(l.created_at)}</td><td>${esc(l.user_name)}</td><td>${esc(l.action)}</td><td>${esc(l.entity_type)}</td><td>${esc(l.entity_id)}</td><td class="log-detail">${esc(l.details)}</td></tr>`).join('')}</tbody></table></div></section>`}
 function wirePage(){
- $('[data-go]').forEach(b=>b.onclick=()=>{page=b.dataset.go;render()});
+ $$('[data-go]').forEach(b=>b.onclick=()=>{page=b.dataset.go;render()});
  $('#passwordForm')?.addEventListener('submit',changeAdminPassword);$('#ticketForm')?.addEventListener('submit',createTicket);$('#itemForm')?.addEventListener('submit',createItem);$('#userForm')?.addEventListener('submit',createUser);
  $('#ticketSearch')?.addEventListener('input',e=>{const q=e.target.value.toLowerCase();$('#ticketRows').innerHTML=ticketTable(cache.tickets.filter(t=>JSON.stringify(t).toLowerCase().includes(q)))});
  $('#itemSearch')?.addEventListener('input',e=>{const q=e.target.value.toLowerCase();$('#itemRows').innerHTML=itemTable(cache.items.filter(t=>JSON.stringify(t).toLowerCase().includes(q)))});
  $('#printAll')?.addEventListener('click',()=>printLabels(cache.items));
- $('[data-receipt]').forEach(b=>b.onclick=()=>{const t=cache.tickets.find(x=>x.id===Number(b.dataset.receipt));if(t)printReceipt(t)});
+ $$('[data-receipt]').forEach(b=>b.onclick=()=>{const t=cache.tickets.find(x=>x.id===Number(b.dataset.receipt));if(t)printReceipt(t)});
  $$('[data-status]').forEach(b=>b.onclick=()=>updateStatus(b.dataset.status,b.dataset.next));
   
- $('[data-assign]').forEach(b=>b.onclick=()=>assignTicket(b.dataset.assign));
- $('[data-printcode]').forEach(b=>b.onclick=()=>printBarcode(b.dataset.printcode));
- $('[data-deleteitem]').forEach(b=>b.onclick=()=>deleteItem(b.dataset.deleteitem));
- $('[data-disableuser]').forEach(b=>b.onclick=()=>disableUser(b.dataset.disableuser));
- $('[data-export]').forEach(b=>b.onclick=()=>downloadReport(b.dataset.export,b.dataset.format));
+ $$('[data-assign]').forEach(b=>b.onclick=()=>assignTicket(b.dataset.assign));
+ $$('[data-printcode]').forEach(b=>b.onclick=()=>printBarcode(b.dataset.printcode));
+ $$('[data-deleteitem]').forEach(b=>b.onclick=()=>deleteItem(b.dataset.deleteitem));
+ $$('[data-disableuser]').forEach(b=>b.onclick=()=>disableUser(b.dataset.disableuser));
+ $$('[data-export]').forEach(b=>b.onclick=()=>downloadReport(b.dataset.export,b.dataset.format));
  $('#scanItemForm')?.addEventListener('submit',scanItem);$('#scanReceiptForm')?.addEventListener('submit',scanReceipt);
  $$('[data-details]').forEach(b=>b.onclick=()=>openTicketDetails(b.dataset.details));
 }
