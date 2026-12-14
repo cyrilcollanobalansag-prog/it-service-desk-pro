@@ -86,6 +86,12 @@ const today = () => new Date().toISOString().slice(0, 10);
 const clean = (v, max = 500) => String(v ?? '').trim().slice(0, max);
 const digits = v => /^\d{1,30}$/.test(String(v ?? ''));
 const validText = (v, max = 500) => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
+function verifyAdminPassword(input, expected) {
+  if (typeof input !== 'string' || typeof expected !== 'string') return false;
+  const inputBuffer = Buffer.from(input, 'utf8');
+  const expectedBuffer = Buffer.from(expected, 'utf8');
+  return inputBuffer.length === expectedBuffer.length && crypto.timingSafeEqual(inputBuffer, expectedBuffer);
+}
 async function makeBarcode() {
   for (;;) {
     const code = String(100000000000 + Math.floor(Math.random() * 900000000000));
@@ -108,7 +114,13 @@ app.post('/api/login', loginLimiter, async (req, res, next) => {
     const result = await q('SELECT id,rfid,name,role,active FROM users WHERE rfid=$1', [rfid]);
     const user = result.rows[0];
     if (!user || !user.active) return res.status(401).json({ error: 'RFID is not registered or is disabled.' });
-    if (user.role === 'ADMIN' && clean(req.body.password, 200) !== (process.env.ADMIN_PASSWORD || 'admin123')) return res.status(401).json({ error: 'Administrator password is incorrect.' });
+    if (user.role === 'ADMIN') {
+      const expectedPassword = process.env.ADMIN_PASSWORD;
+      if (!expectedPassword) return res.status(503).json({ error: 'Administrator password is not configured on the server.' });
+      if (!verifyAdminPassword(typeof req.body.password === 'string' ? req.body.password : '', expectedPassword)) {
+        return res.status(401).json({ error: 'Administrator password is incorrect.' });
+      }
+    }
     req.session.regenerate(async err => {
       if (err) return res.status(500).json({ error: 'Could not start session.' });
       try {
